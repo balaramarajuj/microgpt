@@ -1,0 +1,97 @@
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+from dataclasses import dataclass
+from Transformer.GPT.pepperconfig import PepperConfig as GPTConfig
+
+
+class SelfAttention(nn.Module):
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        self.n_head = config.n_head
+        self.n_embed = config.n_embd
+        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd)
+
+    def forward(self, x):
+        B, T, C = x.size()
+        q, k, v = self.c_attn(x).split(self.n_embed, dim=2)
+        
+        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        
+        dropout_val = 0.1 if self.training else 0.0
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=dropout_val, is_causal=True)
+        
+        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        y = self.c_proj(y)
+        return y
+
+class FeedForward(nn.Module):
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(config.n_embd, 4 * config.n_embd),
+            nn.GELU(),
+            nn.Linear(4 * config.n_embd, config.n_embd),
+            nn.Dropout(0.1)
+        )
+    def forward(self, x):
+        return self.net(x)
+
+class Block(nn.Module):
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(config.n_embd)
+        self.ln2 = nn.LayerNorm(config.n_embd)
+        self.attn = SelfAttention(config)
+        self.mlp = FeedForward(config)
+
+    def forward(self, x):
+        # Clean Pre-LN standard implementation
+        x = x + self.attn(self.ln1(x))
+        x = x + self.mlp(self.ln2(x))
+        return x
+
+class Pepper(nn.Module):
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        self.transformer = nn.ModuleDict(dict(
+            token_embedding_table = nn.Embedding(config.vocab_size, config.n_embd),
+            position_embedding_table = nn.Embedding(config.block_size, config.n_embd),
+            blocks = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
+            ly_n = nn.LayerNorm(config.n_embd)
+        ))
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        # Optimization: Weight-tying
+        self.transformer.token_embedding_table.weight = self.lm_head.weight
+
+    def forward(self, input_tokens, target_tokens=None):
+        B, T = input_tokens.size()
+        token_embeds = self.transformer.token_embedding_table(input_tokens)
+        
+        # FIX 4: Corrected parentheses syntax for torch.arange
+        pos_indices = torch.arange(0, T, dtype=torch.long, device=input_tokens.device)
+        position_embeddings = self.transformer.position_embedding_table(pos_indices)
+        
+        x = token_embeds + position_embeddings
+        
+        # FIX 2: Removed duplicate sequential additions here
+        for block in self.transformer.blocks:
+            x = block(x)
+            
+        x = self.transformer.ly_n(x)
+        logits = self.lm_head(x)
+
+        if target_tokens is None:
+            loss = None
+        else:
+            B, T, C = logits.shape
+            logits = logits.view(B * T, C)
+            target_tokens = target_tokens.view(B * T)
+            loss = F.cross_entropy(logits, target_tokens)
+
+        return logits, loss
+
+
